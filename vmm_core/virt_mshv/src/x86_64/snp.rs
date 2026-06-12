@@ -22,6 +22,7 @@ use loader::importer::BootPageAcceptance;
 use memory_range::MemoryRange;
 use mshv_bindings::mshv_complete_isolated_import;
 use mshv_bindings::mshv_import_isolated_pages;
+use mshv_bindings::mshv_modify_gpa_host_access;
 use virt::state::HvRegisterState;
 use x86defs::snp::HvPspCpuidLeaf;
 use x86defs::snp::HvPspCpuidPage;
@@ -54,6 +55,15 @@ const IMPORT_CHUNK_PAGES: usize = 256;
 /// guest e820 map, so the guest will not clobber it), mirroring the VP-context
 /// location used by the IGVM/cloud-hypervisor boot path.
 const VMSA_GPA: u64 = 0x0000_0000_000f_f000;
+
+/// Parses a `u64` written in decimal or `0x`-prefixed hexadecimal.
+fn parse_u64(s: &str) -> Option<u64> {
+    let s = s.trim();
+    match s.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => s.parse::<u64>().ok(),
+    }
+}
 
 impl virt::FinalizeInitialPageImports for MshvPartition {
     type Error = Error;
@@ -289,6 +299,80 @@ impl MshvPartitionInner {
         Ok(())
     }
 
+    /// Acquires host (hypervisor-partition) read/write access to a range of
+    /// guest pages, so kernel offload backends (e.g. `vhost_vsock`) can reach
+    /// the guest's virtqueues/buffers through the host mapping.
+    ///
+    /// The pages **must already be in the SHARED state** — MSHV rejects (EIO)
+    /// an acquire on pages the guest still holds private. (Acquiring access does
+    /// not bypass the RMP: private pages remain integrity-protected against host
+    /// writes.) The GPAs are passed as page-aligned byte addresses.
+    pub(crate) fn gain_host_access(&self, base_gpa: u64, page_count: usize) -> Result<(), Error> {
+        let acquire_flags: u8 = (1u8 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_ACQUIRE)
+            | (1u8 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_READABLE)
+            | (1u8 << mshv_bindings::MSHV_GPA_HOST_ACCESS_BIT_WRITABLE);
+        let mut done = 0usize;
+        while done < page_count {
+            let n = (page_count - done).min(IMPORT_CHUNK_PAGES);
+            let start = base_gpa + (done as u64) * HV_PAGE_SIZE;
+            let gpas: Vec<u64> = (0..n)
+                .map(|i| start + (i as u64) * HV_PAGE_SIZE)
+                .collect();
+            let mut req = vec_with_array_field::<mshv_modify_gpa_host_access, u64>(n);
+            req[0].page_count = n as u64;
+            req[0].flags = acquire_flags;
+            // SAFETY: allocated with a trailing array of `n` u64s.
+            unsafe {
+                let slice = req[0].guest_pfns.as_mut_slice(n);
+                slice.copy_from_slice(&gpas);
+            }
+            self.vmfd
+                .modify_gpa_host_access(&req[0])
+                .map_err(|e| ErrorInner::ModifyGpaHostAccess(e.into()))?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Lazily (and once) acquires host access to the guest's shared-page pool.
+    ///
+    /// Called from the run loop on the first SEV VMGEXIT intercept: by then the
+    /// guest has shared its pool (via offloaded GHCB-MSR PSC during early mm
+    /// setup) but no device queue has started yet, so it is the correct moment
+    /// to make the shared pages host-accessible. The pool's base/size default to
+    /// the rustics layout and can be overridden via `OPENVMM_SNP_SHARED_BASE` /
+    /// `OPENVMM_SNP_SHARED_PAGES` for other guests.
+    pub(crate) fn acquire_shared_host_access_once(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .shared_host_access_acquired
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let base = std::env::var("OPENVMM_SNP_SHARED_BASE")
+            .ok()
+            .and_then(|s| parse_u64(&s))
+            .unwrap_or(0x420_0000);
+        let pages = std::env::var("OPENVMM_SNP_SHARED_PAGES")
+            .ok()
+            .and_then(|s| parse_u64(&s))
+            .unwrap_or(512) as usize;
+        match self.gain_host_access(base, pages) {
+            Ok(()) => tracing::info!(
+                base_gpa = base,
+                pages,
+                "acquired host access to guest shared-page pool"
+            ),
+            Err(err) => tracing::error!(
+                error = &err as &dyn std::error::Error,
+                base_gpa = base,
+                pages,
+                "failed to acquire host access to guest shared-page pool (vhost offload may not work)"
+            ),
+        }
+    }
+
     fn page_is_zero(&self, gpa: u64) -> Result<bool, Error> {
         let mut buf = [0u8; HV_PAGE_SIZE as usize];
         self.gm
@@ -517,22 +601,16 @@ fn build_snp_vmsa(regs: &virt::vp::Registers) -> SevVmsa {
     vmsa.efer = regs.efer | x86defs::X64_EFER_SVME;
 
     vmsa.rflags = regs.rflags;
-    // The Linux ELF loader sets rip to the ELF entry (`start64` = 0x10010c),
-    // which is the bare-metal/multiboot entry: it issues cpuid/rdmsr/wrmsr
-    // before any IDT/#VC handler exists. Under SEV-SNP those instructions
-    // #VC and, with no handler, triple-fault. rustics provides a dedicated
-    // SNP entry, `start_snp` (0x1001e1), which performs an entirely
-    // #VC-free bootstrap (RIP-relative setup + only non-intercepted MSRs)
-    // and installs the #VC handler in kmain before issuing any intercepted
-    // instruction. Enter there instead. Overridable via env for iteration.
+    // Enter at the loader-provided entry point (the kernel's ELF entry,
+    // `start64`). rustics' `start64` is a #VC-free 64-bit bootstrap (it only
+    // touches non-intercepted MSRs and sets up paging from the loader-provided
+    // tables) and installs its #VC handler before issuing any intercepted
+    // instruction, so it is safe to enter directly under SEV-SNP. An explicit
+    // entry can still be forced via env for iteration.
     let snp_rip = std::env::var("OPENVMM_SNP_RIP")
         .ok()
-        .and_then(|s| {
-            let s = s.trim();
-            let s = s.strip_prefix("0x").unwrap_or(s);
-            u64::from_str_radix(s, 16).ok()
-        })
-        .unwrap_or(0x0010_01e1);
+        .and_then(|s| parse_u64(&s))
+        .unwrap_or(regs.rip);
     vmsa.rip = snp_rip;
     vmsa.rsp = regs.rsp;
     vmsa.rbp = regs.rbp;

@@ -286,6 +286,12 @@ struct MshvPartitionInner {
     /// Set to `true` when partition time is frozen (e.g. during reset).
     /// The first VP to enter `run_vp` after a freeze will thaw time.
     time_frozen: Mutex<bool>,
+    /// Set once the host has acquired host access to the guest's shared-page
+    /// pool (so kernel offload backends such as `vhost_vsock` can reach the
+    /// guest's virtqueues/buffers). Acquired lazily, after the guest has
+    /// shared the pool but before the first device queue starts.
+    #[cfg(guest_arch = "x86_64")]
+    shared_host_access_acquired: AtomicBool,
 }
 
 struct MshvVpInner {
@@ -738,6 +744,9 @@ enum ErrorInner {
     #[cfg(guest_arch = "x86_64")]
     #[error("failed to complete SNP isolated import")]
     CompleteIsolatedImport(#[source] KernelError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to modify GPA host access")]
+    ModifyGpaHostAccess(#[source] KernelError),
     #[cfg(guest_arch = "x86_64")]
     #[error("failed to query CPUID for the SNP CPUID page")]
     SnpCpuid(#[source] KernelError),

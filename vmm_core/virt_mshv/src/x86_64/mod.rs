@@ -489,6 +489,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             // the partition; otherwise the hypervisor never schedules the VP
             // and `MSHV_RUN_VP` blocks forever waiting to be kicked.
             time_frozen: Mutex::new(self.config.isolation.is_isolated()),
+            shared_host_access_acquired: std::sync::atomic::AtomicBool::new(false),
         });
 
         let partition = MshvPartition {
@@ -972,6 +973,13 @@ impl MshvProcessor<'_> {
 
         let info = message.as_message::<hvdef::HvX64VmgexitInterceptMessage>();
         let ghcb_msr = info.ghcb_msr;
+
+        // On the first VMGEXIT intercept the guest has already shared its
+        // GHCB/virtio pool (via offloaded GHCB-MSR PSC during early mm setup),
+        // but no device queue has started yet. Acquire host access to that
+        // shared pool now so kernel offload backends (vhost_vsock) can reach the
+        // guest's virtqueues/buffers once their queues start.
+        self.partition.acquire_shared_host_access_once();
         let sw_exit_code = info.ghcb_page.standard.sw_exit_code;
         let sw_exit_info1 = info.ghcb_page.standard.sw_exit_info1;
         let sw_exit_info2 = info.ghcb_page.standard.sw_exit_info2;
