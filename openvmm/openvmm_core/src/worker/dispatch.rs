@@ -1090,7 +1090,10 @@ impl InitializedVm {
             }
             if !cfg.floppy_disks.is_empty()
                 || !cfg.ide_disks.is_empty()
-                || !cfg.virtio_devices.is_empty()
+                || !cfg
+                    .virtio_devices
+                    .iter()
+                    .all(|(bus, _)| matches!(bus, VirtioBus::Mmio))
             {
                 anyhow::bail!("KVM {isolation_name} guest_memfd does not support disks");
             }
