@@ -1646,17 +1646,29 @@ async fn vm_config_from_command_line(
 
     if let Some(vsock_path) = &opt.virtio_vsock_path {
         let listener = vsock_listener(Some(vsock_path))?.unwrap();
-        add_virtio_device(
-            VirtioBusCli::Auto,
-            virtio_resources::vsock::VirtioVsockHandle {
-                // The guest CID does not matter since the UDS relay does not use it. It just needs
-                // to be some non-reserved value for the guest to use.
-                guest_cid: 0x3,
-                base_path: vsock_path.clone(),
-                listener,
-            }
-            .into_resource(),
-        );
+        let resource = virtio_resources::vsock::VirtioVsockHandle {
+            // The guest CID does not matter since the UDS relay does not use it. It just needs
+            // to be some non-reserved value for the guest to use.
+            guest_cid: 0x3,
+            base_path: vsock_path.clone(),
+            listener,
+        }
+        .into_resource();
+        if let Some(pcie_port) = &opt.virtio_vsock_pcie_port {
+            pcie_devices.push(PcieDeviceConfig {
+                port_name: pcie_port.clone(),
+                resource: VirtioPciDeviceHandle(resource).into_resource(),
+            });
+        } else {
+            add_virtio_device(opt.virtio_vsock_bus, resource);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(guest_cid) = opt.virtio_vsock_vhost_cid {
+        let resource = virtio_resources::vsock::VirtioVsockVhostHandle { guest_cid }
+            .into_resource();
+        add_virtio_device(opt.virtio_vsock_bus, resource);
     }
 
     let mut cfg = Config {
@@ -1860,7 +1872,10 @@ fn validate_isolation_config(cfg: &Config) -> anyhow::Result<()> {
 
     if !cfg.floppy_disks.is_empty()
         || !cfg.ide_disks.is_empty()
-        || !cfg.virtio_devices.is_empty()
+        || !cfg
+            .virtio_devices
+            .iter()
+            .all(|(bus, _)| matches!(bus, VirtioBus::Mmio))
         || !only_virtio_pcie_devices
         || !cfg.vpci_devices.is_empty()
         || !only_supported_chipset_devices

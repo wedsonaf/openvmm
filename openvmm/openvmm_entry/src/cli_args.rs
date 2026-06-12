@@ -543,6 +543,22 @@ options:
     #[clap(long, value_name = "PATH")]
     pub virtio_vsock_path: Option<String>,
 
+    /// attach the virtio vsock device to the specified PCIe port
+    #[clap(long, value_name = "PORT", requires("virtio_vsock_path"))]
+    pub virtio_vsock_pcie_port: Option<String>,
+
+    /// add the virtio vsock device under either the PCI or MMIO bus, or
+    /// whatever the hypervisor supports (pci | mmio | vpci | auto)
+    #[clap(long, value_name = "BUS", default_value = "auto")]
+    pub virtio_vsock_bus: VirtioBusCli,
+
+    /// expose the guest in the host AF_VSOCK namespace via the kernel
+    /// vhost_vsock device, using the given guest context id (must be >= 3).
+    /// Requires /dev/vhost-vsock and the vhost_vsock kernel module. Linux only.
+    #[cfg(target_os = "linux")]
+    #[clap(long, value_name = "CID")]
+    pub virtio_vsock_vhost_cid: Option<u64>,
+
     /// expose a virtio network with the given backend (dio | vmnic | tap |
     /// none)
     ///

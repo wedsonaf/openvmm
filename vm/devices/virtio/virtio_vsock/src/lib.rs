@@ -11,6 +11,8 @@ pub mod resolver;
 mod ring;
 mod spec;
 mod unix_relay;
+#[cfg(target_os = "linux")]
+pub mod vhost;
 
 #[cfg(test)]
 mod integration_tests;

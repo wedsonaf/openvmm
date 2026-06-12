@@ -9557,6 +9557,7 @@ dependencies = [
  "guid",
  "hybrid_vsock",
  "inspect",
+ "libc",
  "mesh",
  "open_enum",
  "pal_async",

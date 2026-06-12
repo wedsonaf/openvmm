@@ -1591,6 +1591,29 @@ impl GuestMemory {
         }
     }
 
+    /// Returns the host virtual mappings of all mapped guest-memory regions
+    /// as `(base_gpa, host_va, len)`.
+    ///
+    /// Intended for kernel offload backends (e.g. `vhost`) that need the raw
+    /// linear mapping of guest RAM to build a translation table, regardless of
+    /// any access bitmaps. Only regions that have a host mapping are returned.
+    pub fn mapped_regions(&self) -> Vec<(u64, *mut u8, u64)> {
+        self.inner
+            .regions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, region)| {
+                region.mapping.map(|SendPtrU8(ptr)| {
+                    (
+                        (i as u64) << self.inner.region_def.region_bits,
+                        ptr.as_ptr(),
+                        region.len,
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
     pub fn iova(&self, gpa: u64) -> Option<u64> {

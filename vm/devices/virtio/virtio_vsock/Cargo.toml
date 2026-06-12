@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 guestmem.workspace = true
 hybrid_vsock.workspace = true
+libc.workspace = true
+pal_event.workspace = true
 inspect.workspace = true
 pal_async.workspace = true
 task_control.workspace = true

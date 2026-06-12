@@ -234,4 +234,16 @@ pub mod vsock {
     impl ResourceId<VirtioDeviceHandle> for VirtioVsockHandle {
         const ID: &'static str = "virtio-vsock";
     }
+
+    /// Handle for a kernel `vhost_vsock`-backed virtio-vsock device, which
+    /// exposes the guest in the host's real `AF_VSOCK` namespace at the given
+    /// guest context id.
+    #[derive(MeshPayload)]
+    pub struct VirtioVsockVhostHandle {
+        pub guest_cid: u64,
+    }
+
+    impl ResourceId<VirtioDeviceHandle> for VirtioVsockVhostHandle {
+        const ID: &'static str = "virtio-vsock-vhost";
+    }
 }
