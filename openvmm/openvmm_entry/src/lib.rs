@@ -992,7 +992,10 @@ async fn vm_config_from_command_line(
             .context("failed to open igvm file")?
             .into();
         let cmdline = opt.cmdline.join(" ");
-        with_hv = true;
+        // A self-contained SEV-SNP IGVM guest carries its own boot environment
+        // and does not use openvmm's Hyper-V enlightenment layer (the SNP
+        // isolation validation also forbids it).
+        with_hv = !matches!(opt.isolation, Some(cli_args::IsolationCli::Snp));
 
         load_mode = LoadMode::Igvm {
             file,
@@ -1800,8 +1803,8 @@ fn validate_isolation_config(cfg: &Config) -> anyhow::Result<()> {
         openvmm_defs::config::IsolationType::Vbs => unreachable!(),
     };
 
-    if !matches!(cfg.load_mode, LoadMode::Linux { .. }) {
-        anyhow::bail!("{isolation_name} isolation currently only supports Linux direct boot");
+    if !matches!(cfg.load_mode, LoadMode::Linux { .. } | LoadMode::Igvm { .. }) {
+        anyhow::bail!("{isolation_name} isolation currently only supports Linux direct boot or IGVM");
     }
 
     if cfg.hypervisor.with_hv {

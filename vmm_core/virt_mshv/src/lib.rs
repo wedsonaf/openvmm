@@ -236,6 +236,15 @@ pub struct MshvPartition {
     synic_ports: Arc<virt::synic::SynicPorts<MshvPartitionInner>>,
 }
 
+#[cfg(guest_arch = "x86_64")]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Inspect)]
+pub(crate) enum SnpLaunchState {
+    NotStarted,
+    Started,
+    Finished,
+    Failed,
+}
+
 #[derive(Inspect)]
 struct MshvPartitionInner {
     #[inspect(skip)]
@@ -261,6 +270,19 @@ struct MshvPartitionInner {
     cpuid: virt::CpuidLeafSet,
     #[cfg(guest_arch = "x86_64")]
     software_devices: virt::x86::apic_software_device::ApicSoftwareDevices,
+    /// The isolation type of this partition (SNP or none).
+    #[cfg(guest_arch = "x86_64")]
+    isolation: virt::IsolationType,
+    /// State machine tracking the SNP launch (initial page import) flow.
+    #[cfg(guest_arch = "x86_64")]
+    snp_launch_state: Mutex<SnpLaunchState>,
+    /// BSP initial register state stashed during `set_initial_regs` for an
+    /// isolated (SEV-SNP) partition. On mshv the VP's architectural state
+    /// lives in the encrypted VMSA and can only be set once the launch has
+    /// been completed (`complete_isolated_import`), so the registers are
+    /// applied at the end of the SNP launch instead of immediately.
+    #[cfg(guest_arch = "x86_64")]
+    pending_bsp_regs: Mutex<Option<virt::vp::Registers>>,
     /// Set to `true` when partition time is frozen (e.g. during reset).
     /// The first VP to enter `run_vp` after a freeze will thaw time.
     time_frozen: Mutex<bool>,
@@ -701,6 +723,36 @@ enum ErrorInner {
     #[cfg(guest_arch = "x86_64")]
     #[error("failed to create virtual device")]
     NewDevice(#[source] virt::x86::apic_software_device::DeviceIdInUse),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("SNP launch already in progress")]
+    SnpLaunchInProgress,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("SNP launch previously failed")]
+    SnpLaunchFailed,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to import SNP isolated pages")]
+    ImportIsolatedPages(#[source] KernelError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to map SNP guest memory")]
+    SnpMapGuestMemory(#[source] KernelError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to complete SNP isolated import")]
+    CompleteIsolatedImport(#[source] KernelError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to query CPUID for the SNP CPUID page")]
+    SnpCpuid(#[source] KernelError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("guest memory access failed during SNP launch")]
+    SnpGuestMemory(#[source] guestmem::GuestMemoryError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("unsupported SNP page acceptance: {0:?}")]
+    UnsupportedSnpPageAcceptance(loader::importer::BootPageAcceptance),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("too many entries for the SNP CPUID page: {0}")]
+    TooManySnpCpuidEntries(usize),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("missing BSP register state for SNP VMSA")]
+    SnpMissingBspRegs,
 }
 
 /// Equivalent to [`MshvError`] but has a much better error message.
@@ -854,6 +906,18 @@ impl virt::PartitionMemoryMap for MshvPartitionInner {
             exec,
         )
         .entered();
+        // For an isolated (SEV-SNP) partition, defer the actual
+        // MSHV_SET_GUEST_MEMORY hypercall until the launch is finalized. The
+        // kernel maps an encrypted partition's RAM by first making it
+        // exclusive to the guest (MAKE_EXCLUSIVE), which removes host access.
+        // If we mapped now, the loader's subsequent writes of the initial
+        // guest image would fault. Instead we record the region here and map
+        // it (then import/measure it) in `snp_launch_initial_pages`, once the
+        // host has finished populating guest memory. See `x86_64::snp`.
+        if self.isolation.is_isolated() {
+            state.ranges[slot_to_use] = Some(mem_region);
+            return Ok(());
+        }
         self.vmfd.map_user_memory(mem_region)?;
         state.ranges[slot_to_use] = Some(mem_region);
         Ok(())
@@ -877,7 +941,18 @@ impl virt::PartitionMemoryMap for MshvPartitionInner {
                     size = region.size,
                 )
                 .entered();
-                self.vmfd.unmap_user_memory(*region)?;
+                // For an isolated partition the recorded regions are only
+                // actually mapped once the SNP launch has finished (see
+                // `map_range`). If we never reached that point, there is
+                // nothing to unmap in the hypervisor.
+                #[cfg(guest_arch = "x86_64")]
+                let mapped = !self.isolation.is_isolated()
+                    || matches!(*self.snp_launch_state.lock(), SnpLaunchState::Finished);
+                #[cfg(not(guest_arch = "x86_64"))]
+                let mapped = true;
+                if mapped {
+                    self.vmfd.unmap_user_memory(*region)?;
+                }
                 *entry = None;
             } else {
                 assert!(

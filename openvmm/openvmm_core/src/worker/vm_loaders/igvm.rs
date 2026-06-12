@@ -122,12 +122,15 @@ fn from_igvm_vtl(vtl: igvm::hv_defs::Vtl) -> hvdef::Vtl {
 
 /// Read and parse an IgvmFile from a File. This assumes the file is a VBS IGVM
 /// file.
-pub fn read_igvm_file(mut file: &std::fs::File) -> Result<IgvmFile, Error> {
+pub fn read_igvm_file(
+    mut file: &std::fs::File,
+    isolation: igvm::IsolationType,
+) -> Result<IgvmFile, Error> {
     let mut file_contents = Vec::new();
     file.rewind().map_err(Error::Igvm)?;
     file.read_to_end(&mut file_contents).map_err(Error::Igvm)?;
 
-    let igvm_file = IgvmFile::new_from_binary(&file_contents, Some(igvm::IsolationType::Vbs))
+    let igvm_file = IgvmFile::new_from_binary(&file_contents, Some(isolation))
         .map_err(Error::InvalidIgvmFile)?;
 
     Ok(igvm_file)

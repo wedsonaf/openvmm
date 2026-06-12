@@ -890,7 +890,11 @@ impl InitializedVm {
 
         // Pre-parse the igvm file early.
         let igvm_file = if let LoadMode::Igvm { file, .. } = &cfg.load_mode {
-            let igvm_file = super::vm_loaders::igvm::read_igvm_file(file)
+            let igvm_isolation = match cfg.hypervisor.with_isolation {
+                Some(IsolationType::Snp) => igvm::IsolationType::Snp,
+                _ => igvm::IsolationType::Vbs,
+            };
+            let igvm_file = super::vm_loaders::igvm::read_igvm_file(file, igvm_isolation)
                 .context("reading igvm file failed")?;
             Some(igvm_file)
         } else {
@@ -942,7 +946,12 @@ impl InitializedVm {
         let physical_address_size = proto.max_physical_address_size();
 
         // Determine if a special vtl2 memory allocation should be used.
-        let vtl2_layout = if let LoadMode::Igvm {
+        let vtl2_layout = if cfg.hypervisor.with_isolation == Some(IsolationType::Snp) {
+            // A self-contained SEV-SNP IGVM guest has no VTL2/paravisor; skip
+            // the OpenHCL VTL2 memory-layout computation (which parses
+            // VBS-only headers).
+            None
+        } else if let LoadMode::Igvm {
             vtl2_base_address, ..
         } = &cfg.load_mode
         {
@@ -1021,7 +1030,7 @@ impl InitializedVm {
                 Some(IsolationType::Cca) => "CCA",
                 _ => unreachable!(),
             };
-            if !matches!(cfg.load_mode, LoadMode::Linux { .. }) {
+            if !matches!(cfg.load_mode, LoadMode::Linux { .. } | LoadMode::Igvm { .. }) {
                 anyhow::bail!(
                     "KVM {isolation_name} guest_memfd currently only supports direct Linux load mode"
                 );
@@ -3042,6 +3051,18 @@ impl LoadedVmInner {
                 vtl2_base_address,
                 com_serial,
             } => {
+                // A self-contained SEV-SNP guest image (e.g. the rustics
+                // microkernel) carries its full launch context in the IGVM
+                // file. Use the dedicated SNP loader, which preserves the
+                // image's known-good boot environment (VMSA, page tables, and
+                // CPUID/secrets pages), instead of the OpenHCL/VTL2 loader.
+                if self.hypervisor_cfg.with_isolation == Some(IsolationType::Snp) {
+                    super::vm_loaders::snp_igvm::load_snp_igvm(
+                        self.igvm_file.as_ref().expect("should be already read"),
+                        &self.gm,
+                        &self.mem_layout,
+                    )?
+                } else {
                 let madt = acpi_builder.build_madt();
                 let srat = acpi_builder.build_srat();
                 const ENTROPY_SIZE: usize = 64;
@@ -3071,6 +3092,7 @@ impl LoadedVmInner {
                     vtl2_chipset_mmio: self.vtl2_chipset_mmio,
                 };
                 super::vm_loaders::igvm::load_igvm(params)?
+                }
             }
 
             #[expect(clippy::allow_attributes)]
@@ -3510,8 +3532,12 @@ impl LoadedVm {
         self.inner.next_igvm_file = None;
 
         // Load the new IGVM file into memory.
-        let igvm_file =
-            super::vm_loaders::igvm::read_igvm_file(file).context("reading igvm file failed")?;
+        let igvm_isolation = match self.inner.hypervisor_cfg.with_isolation {
+            Some(IsolationType::Snp) => igvm::IsolationType::Snp,
+            _ => igvm::IsolationType::Vbs,
+        };
+        let igvm_file = super::vm_loaders::igvm::read_igvm_file(file, igvm_isolation)
+            .context("reading igvm file failed")?;
 
         self.inner.next_igvm_file = Some(igvm_file);
         Ok(())

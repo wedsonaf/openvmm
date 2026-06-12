@@ -193,6 +193,16 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_registers(&mut self, value: &vp::Registers) -> Result<(), Self::Error> {
+        // On an isolated (SEV-SNP) partition the VP's architectural state lives
+        // in the encrypted VMSA and can only be set once the launch has
+        // completed. Stash the BSP's initial registers; they are applied at the
+        // end of the SNP launch (see `x86_64::snp`).
+        if self.partition.isolation.is_isolated() {
+            if self.vpindex.is_bsp() {
+                *self.partition.pending_bsp_regs.lock() = Some(value.clone());
+            }
+            return Ok(());
+        }
         self.set_register_state(value)
     }
 
@@ -295,6 +305,11 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_mtrrs(&mut self, value: &vp::Mtrrs) -> Result<(), Self::Error> {
+        // MTRRs are part of the guest-managed, VMSA-resident MSR state for an
+        // isolated partition and cannot be set from the host.
+        if self.partition.isolation.is_isolated() {
+            return Ok(());
+        }
         self.set_register_state(value)
     }
 
@@ -303,6 +318,9 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn set_pat(&mut self, value: &vp::Pat) -> Result<(), Self::Error> {
+        if self.partition.isolation.is_isolated() {
+            return Ok(());
+        }
         self.set_register_state(value)
     }
 

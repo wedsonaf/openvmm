@@ -5,6 +5,7 @@
 
 mod vm_state;
 mod vp_state;
+mod snp;
 
 use crate::Error;
 use crate::ErrorInner;
@@ -34,6 +35,8 @@ use hvdef::Vtl;
 use hvdef::hypercall::HvRegisterAssoc;
 use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::VcpuFd;
+use mshv_ioctls::VmFd;
+use std::os::unix::io::AsRawFd;
 use pal::unix::pthread::Pthread;
 use parking_lot::Mutex;
 use pci_core::msi::SignalMsi;
@@ -61,6 +64,43 @@ use vmcore::reference_time::ReferenceTimeSource;
 use x86defs::RFlags;
 use x86defs::SegmentRegister;
 
+/// Sets a partition property using the typed `MSHV_SET_PARTITION_PROPERTY`
+/// ioctl rather than the generic `MSHV_ROOT_HVCALL` hypercall that
+/// [`mshv_ioctls::VmFd::set_partition_property`] uses.
+///
+/// For a SEV-SNP partition this matters: the kernel mshv driver only records
+/// the partition's isolation state (so that it releases host SLAT access to
+/// guest RAM before mapping it) when the isolation policy is set through this
+/// typed ioctl. Setting it via the generic root-hypercall path bypasses the
+/// driver's bookkeeping, leaving the partition unmarked as encrypted, and
+/// guest-RAM mapping then fails with HV_STATUS_ACCESS_DENIED. cloud-hypervisor
+/// uses this typed ioctl.
+pub(crate) fn set_partition_property_typed(
+    vmfd: &VmFd,
+    code: u32,
+    value: u64,
+) -> Result<(), Error> {
+    let property = mshv_bindings::mshv_partition_property {
+        property_code: code.into(),
+        property_value: value,
+    };
+    // SAFETY: passing a valid pointer to a correctly sized property struct to
+    // the typed MSHV_SET_PARTITION_PROPERTY ioctl on the partition fd.
+    let ret = unsafe {
+        libc::ioctl(
+            vmfd.as_raw_fd(),
+            mshv_ioctls::MSHV_SET_PARTITION_PROPERTY() as _,
+            &property,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(ErrorInner::SetPartitionProperty(KernelError::Kernel(std::io::Error::last_os_error()))
+            .into())
+    }
+}
+
 impl virt::Hypervisor for LinuxMshv {
     type ProtoPartition<'a> = MshvProtoPartition<'a>;
     type Partition = MshvPartition;
@@ -74,16 +114,32 @@ impl virt::Hypervisor for LinuxMshv {
         &mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<MshvProtoPartition<'a>, Self::Error> {
-        if config.isolation.is_isolated() {
-            return Err(ErrorInner::IsolationNotSupported.into());
-        }
+        // Only SEV-SNP isolation is supported on this backend; reject other
+        // isolation types (VBS/TDX/CCA).
+        let snp = match config.isolation {
+            virt::IsolationType::None => false,
+            virt::IsolationType::Snp => true,
+            _ => return Err(ErrorInner::IsolationNotSupported.into()),
+        };
 
         // Build partition creation flags. LAPIC is always enabled (the
         // hypervisor emulates the local APIC). X2APIC is only enabled when
         // the topology requests it.
-        let mut pt_flags: u64 = 1 << mshv_bindings::MSHV_PT_BIT_LAPIC
-            | 1 << mshv_bindings::MSHV_PT_BIT_GPA_SUPER_PAGES
-            | 1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES;
+        //
+        // For a SEV-SNP partition we deliberately avoid the v2
+        // `CPU_AND_XSAVE_FEATURES` creation path and instead create the
+        // partition with the v1 field set only (`pt_flags`/`pt_isolation`),
+        // exactly as cloud-hypervisor does. The kernel only treats a partition
+        // as encrypted (and thus releases host access before mapping guest RAM)
+        // when it recognizes the SNP isolation type during partition creation;
+        // matching the proven cloud-hypervisor create path avoids a guest-RAM
+        // map failure (HV_STATUS_ACCESS_DENIED).
+        let mut pt_flags: u64 =
+            1 << mshv_bindings::MSHV_PT_BIT_LAPIC | 1 << mshv_bindings::MSHV_PT_BIT_GPA_SUPER_PAGES;
+
+        if !snp {
+            pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES;
+        }
 
         match config.processor_topology.apic_mode() {
             vm_topology::processor::x86::ApicMode::X2ApicSupported
@@ -97,28 +153,72 @@ impl virt::Hypervisor for LinuxMshv {
             pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_SMT_ENABLED_GUEST;
         }
 
-        let create_args = mshv_bindings::mshv_create_partition_v2 {
-            pt_flags,
-            pt_isolation: mshv_bindings::MSHV_PT_ISOLATION_NONE as u64,
-            pt_num_cpu_fbanks: mshv_bindings::MSHV_NUM_CPU_FEATURES_BANKS as u16,
-            pt_cpu_fbanks: [
-                !u64::from(supported_processor_features()),
-                !u64::from(supported_processor_features1()),
-            ],
-            pt_disabled_xsave: !u64::from(supported_xsave_features()),
-            ..Default::default()
+        // cloud-hypervisor always creates its SNP partition with X2APIC set
+        // (pt_flags = LAPIC | X2APIC | GPA_SUPER_PAGES). Match that exactly for
+        // the SNP path regardless of the requested APIC mode.
+        if snp {
+            pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_X2APIC;
+        }
+
+        let create_args = if snp {
+            mshv_bindings::mshv_create_partition_v2 {
+                pt_flags,
+                pt_isolation: mshv_bindings::MSHV_PT_ISOLATION_SNP as u64,
+                ..Default::default()
+            }
+        } else {
+            mshv_bindings::mshv_create_partition_v2 {
+                pt_flags,
+                pt_isolation: mshv_bindings::MSHV_PT_ISOLATION_NONE as u64,
+                pt_num_cpu_fbanks: mshv_bindings::MSHV_NUM_CPU_FEATURES_BANKS as u16,
+                pt_cpu_fbanks: [
+                    !u64::from(supported_processor_features()),
+                    !u64::from(supported_processor_features1()),
+                ],
+                pt_disabled_xsave: !u64::from(supported_xsave_features()),
+                ..Default::default()
+            }
         };
 
+        // For an SNP partition, `pt_isolation` is set to SNP in `create_args`
+        // above. The isolation-policy and VMGEXIT-offload properties are set
+        // after partition initialization below (the hypervisor rejects them in
+        // the pre-initialized partition state).
         let vmfd = create_vm_with_retry(&self.mshv, &create_args)?;
 
         // Set synthetic processor features before initialization when the
-        // guest interface is configured.
-        if config.hv_config.is_some() {
-            let synthetic_features = common_synthetic_features()
-                .with_access_partition_reference_tsc(true)
-                .with_access_guest_idle_reg(true)
-                .with_access_frequency_regs(true)
-                .with_enable_extended_gva_ranges_for_flush_virtual_address_list(true);
+        // guest interface is configured. cloud-hypervisor sets these
+        // unconditionally for an SNP partition (it is an "early" property that
+        // must be set between creation and initialization), so do the same for
+        // the SNP path even when no guest hv interface is configured.
+        if config.hv_config.is_some() || snp {
+            let synthetic_features = if snp {
+                // Match cloud-hypervisor's exact synthetic processor feature
+                // set for an SNP partition. The hypervisor rejects the broader
+                // openvmm default set ("property value out of range") when set
+                // as the early pre-initialization property on this partition.
+                hvdef::HvPartitionSyntheticProcessorFeatures::new()
+                    .with_hypervisor_present(true)
+                    .with_hv1(true)
+                    .with_access_partition_reference_counter(true)
+                    .with_access_synic_regs(true)
+                    .with_access_synthetic_timer_regs(true)
+                    .with_access_partition_reference_tsc(true)
+                    .with_access_frequency_regs(true)
+                    .with_access_intr_ctrl_regs(true)
+                    .with_access_vp_index(true)
+                    .with_access_hypercall_regs(true)
+                    .with_access_guest_idle_reg(true)
+                    .with_tb_flush_hypercalls(true)
+                    .with_synthetic_cluster_ipi(true)
+                    .with_direct_synthetic_timers(true)
+            } else {
+                common_synthetic_features()
+                    .with_access_partition_reference_tsc(true)
+                    .with_access_guest_idle_reg(true)
+                    .with_access_frequency_regs(true)
+                    .with_enable_extended_gva_ranges_for_flush_virtual_address_list(true)
+            };
 
             vmfd.set_partition_property(
                 HvPartitionPropertyCode::SyntheticProcFeatures.0,
@@ -130,12 +230,68 @@ impl virt::Hypervisor for LinuxMshv {
         vmfd.initialize()
             .map_err(|e| ErrorInner::CreateVMInitFailed(e.into()))?;
 
-        // Tell the hypervisor how many VPs are in each socket.
-        vmfd.set_partition_property(
-            HvPartitionPropertyCode::ProcessorsPerSocket.0,
-            config.processor_topology.reserved_vps_per_socket() as u64,
-        )
-        .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+        // Set additional partition properties for a SEV-SNP partition: the
+        // isolation (guest) policy and the set of VMGEXIT operations the
+        // hypervisor handles on the guest's behalf. This mirrors what
+        // cloud-hypervisor does for an MSHV SNP partition. These must be set
+        // AFTER partition initialization (the hypervisor returns
+        // HV_STATUS_INVALID_PARTITION_STATE if they are set on a pre-initialized
+        // partition).
+        //
+        // These are set via the typed `MSHV_SET_PARTITION_PROPERTY` ioctl
+        // (see `set_partition_property_typed`): the kernel mshv driver only
+        // marks the partition as encrypted - and thus releases host access to
+        // guest RAM before mapping it - when the isolation policy is set
+        // through that typed ioctl. Using the generic root-hypercall path
+        // leaves the partition unmarked and guest-RAM mapping fails with
+        // HV_STATUS_ACCESS_DENIED.
+        if snp {
+        let snp_policy = mshv_bindings::snp::get_default_snp_guest_policy();
+        let vmgexit_offloads = mshv_bindings::snp::get_default_vmgexit_offload_features();
+        // SAFETY: reading the `as_uint64` field of these C unions, which is
+        // always valid (the unions are plain POD with a u64 view).
+        let (snp_policy, vmgexit_offloads) =
+            unsafe { (snp_policy.as_uint64, vmgexit_offloads.as_uint64) };
+        set_partition_property_typed(
+            &vmfd,
+            HvPartitionPropertyCode::IsolationPolicy.0,
+            snp_policy,
+        )?;
+        set_partition_property_typed(
+            &vmfd,
+            HvPartitionPropertyCode::SevVmgexitOffloads.0,
+            vmgexit_offloads,
+        )?;
+
+        // Match cloud-hypervisor's remaining post-init partition properties for
+        // an SNP partition: ignore writes / read-zero for unimplemented MSRs,
+        // and create a time-frozen partition. Set via the typed ioctl.
+        set_partition_property_typed(
+            &vmfd,
+            HvPartitionPropertyCode::UnimplementedMsrAction.0,
+            mshv_bindings::hv_unimplemented_msr_action_HV_UNIMPLEMENTED_MSR_ACTION_IGNORE_WRITE_READ_ZERO
+                as u64,
+        )?;
+        set_partition_property_typed(&vmfd, HvPartitionPropertyCode::TimeFreeze.0, 1)?;
+        }
+
+        // Tell the hypervisor how many VPs are in each socket. For an SNP
+        // partition use the typed ioctl (matching cloud-hypervisor); issuing a
+        // raw SET_PARTITION_PROPERTY hypercall here bypasses the kernel mshv
+        // driver's bookkeeping for the encrypted partition.
+        if snp {
+            set_partition_property_typed(
+                &vmfd,
+                HvPartitionPropertyCode::ProcessorsPerSocket.0,
+                config.processor_topology.reserved_vps_per_socket() as u64,
+            )?;
+        } else {
+            vmfd.set_partition_property(
+                HvPartitionPropertyCode::ProcessorsPerSocket.0,
+                config.processor_topology.reserved_vps_per_socket() as u64,
+            )
+            .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
+        }
 
         MshvProtoPartition::new(config, vmfd)
     }
@@ -323,7 +479,16 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             synic_ports: Default::default(),
             cpuid,
             software_devices: ApicSoftwareDevices::new(apic_id_map),
-            time_frozen: Mutex::new(false),
+            isolation: self.config.isolation,
+            snp_launch_state: Mutex::new(crate::SnpLaunchState::NotStarted),
+            pending_bsp_regs: Mutex::new(None),
+            // For an SNP partition `new_partition` set the TIME_FREEZE property
+            // to 1 directly on the vmfd (matching cloud-hypervisor, which
+            // creates the partition frozen). Reflect that in the tracked state
+            // so the `thaw_time()` call on the first VP run actually unfreezes
+            // the partition; otherwise the hypervisor never schedules the VP
+            // and `MSHV_RUN_VP` blocks forever waiting to be kicked.
+            time_frozen: Mutex::new(self.config.isolation.is_isolated()),
         });
 
         let partition = MshvPartition {
@@ -353,6 +518,12 @@ impl ProtoPartition for MshvProtoPartition<'_> {
 impl virt::Partition for MshvPartition {
     fn supports_reset(&self) -> Option<&dyn virt::ResetPartition<Error = Error>> {
         Some(self)
+    }
+
+    fn supports_initial_page_import_finalization(
+        &self,
+    ) -> Option<&dyn virt::FinalizeInitialPageImports<Error = Error>> {
+        self.inner.isolation.is_isolated().then_some(self)
     }
 
     fn doorbell_registration(
@@ -523,11 +694,25 @@ impl virt::BindProcessor for MshvProcessorBinder {
             self.vcpufd.as_ref().unwrap()
         };
 
-        let reg_page_ptr = vcpufd
-            .get_vp_reg_page()
-            .expect("register page must be mapped")
-            .0
-            .cast::<HvX64RegisterPage>();
+        let reg_page_ptr = match vcpufd.get_vp_reg_page() {
+            Some(p) => p.0.cast::<HvX64RegisterPage>(),
+            None => {
+                // For an isolated (SEV-SNP) partition the hypervisor does not
+                // expose the shared register page: guest register state lives
+                // in the encrypted VMSA and is never visible to the host. The
+                // runner's accessors still need a valid backing page, so hand
+                // out a private zeroed scratch page that the hypervisor
+                // ignores for isolated VPs. (Userspace register emulation is
+                // not used for SNP guests — IO/MMIO/hypercalls are offloaded
+                // via the GHCB.) Leaked intentionally; it lives for the VP's
+                // lifetime.
+                if self.partition.isolation != virt::IsolationType::None {
+                    Box::into_raw(Box::new(<HvX64RegisterPage as zerocopy::FromZeros>::new_zeroed()))
+                } else {
+                    panic!("register page must be mapped");
+                }
+            }
+        };
 
         let runner = MshvVpRunner {
             vcpufd,
@@ -542,24 +727,32 @@ impl virt::BindProcessor for MshvProcessorBinder {
             deliverability_notifications: HvDeliverabilityNotificationsRegister::new(),
         };
 
-        // Set the APIC state.
-        let apic_base =
-            virt::vp::Apic::at_reset(&this.partition.caps, &this.inner.vp_info).apic_base;
+        // Set the APIC state. For an isolated (SEV-SNP) partition the VP's
+        // architectural state lives in the encrypted VMSA and cannot be set
+        // via SetVpRegisters; the BSP's APIC id (0) is established at VP
+        // creation, so skip this for SNP.
+        if this.partition.isolation == virt::IsolationType::None {
+            let apic_base =
+                virt::vp::Apic::at_reset(&this.partition.caps, &this.inner.vp_info).apic_base;
 
-        let regs = &[
-            HvRegisterAssoc::from((
-                HvX64RegisterName::InitialApicId,
-                u64::from(inner.vp_info.apic_id),
-            )),
-            HvRegisterAssoc::from((HvX64RegisterName::ApicBase, apic_base)),
-            HvRegisterAssoc::from((HvX64RegisterName::ApicId, u64::from(inner.vp_info.apic_id))),
-        ];
+            let regs = &[
+                HvRegisterAssoc::from((
+                    HvX64RegisterName::InitialApicId,
+                    u64::from(inner.vp_info.apic_id),
+                )),
+                HvRegisterAssoc::from((HvX64RegisterName::ApicBase, apic_base)),
+                HvRegisterAssoc::from((
+                    HvX64RegisterName::ApicId,
+                    u64::from(inner.vp_info.apic_id),
+                )),
+            ];
 
-        let reg_count = if this.partition.caps.x2apic { 2 } else { 3 };
+            let reg_count = if this.partition.caps.x2apic { 2 } else { 3 };
 
-        vcpufd
-            .set_hvdef_regs(&regs[..reg_count])
-            .map_err(ErrorInner::Register)?;
+            vcpufd
+                .set_hvdef_regs(&regs[..reg_count])
+                .map_err(ErrorInner::Register)?;
+        }
 
         Ok(this)
     }
@@ -617,8 +810,18 @@ impl MshvProcessor<'_> {
                 let msg = exit.as_message::<hvdef::HvX64ApicEoiMessage>();
                 dev.handle_eoi(msg.interrupt_vector);
             }
+            HvMessageType::HvMessageTypeX64SevVmgexitIntercept => {
+                self.handle_sev_vmgexit_intercept(exit, dev).await?;
+            }
             exit_type => {
-                panic!("Unhandled vcpu exit code {exit_type:?}");
+                let bytes = exit.payload();
+                let n = bytes.len().min(48);
+                tracing::error!(
+                    ?exit_type,
+                    payload = ?&bytes[..n],
+                    "unhandled vcpu exit"
+                );
+                return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
             }
         }
         Ok(())
@@ -683,6 +886,283 @@ impl MshvProcessor<'_> {
             &self.partition.gm,
             X64RegisterIo::new(&mut handler, is_64bit),
         );
+    }
+
+    /// Sets a single 64-bit VP register via the raw mshv ioctl.
+    fn sev_set_reg(&self, name: u32, value: u64) -> Result<(), VpHaltReason> {
+        let assoc = [mshv_bindings::hv_register_assoc {
+            name,
+            value: mshv_bindings::hv_register_value { reg64: value },
+            ..Default::default()
+        }];
+        self.runner.vcpufd.set_reg(&assoc).map_err(|e| {
+            tracing::error!(error = %e, name, "failed to set SEV VP register");
+            VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+        })
+    }
+
+    /// Reads a single 64-bit VP register via the raw mshv ioctl.
+    fn sev_get_reg(&self, name: u32) -> Result<u64, VpHaltReason> {
+        let mut assoc = [mshv_bindings::hv_register_assoc {
+            name,
+            ..Default::default()
+        }];
+        self.runner.vcpufd.get_reg(&mut assoc).map_err(|e| {
+            tracing::error!(error = %e, name, "failed to get SEV VP register");
+            VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+        })?;
+        // SAFETY: reg64 is the active union member for a scalar register.
+        Ok(unsafe { assoc[0].value.reg64 })
+    }
+
+    fn ghcb_read(&self, gpa: u64, data: &mut [u8]) -> Result<(), VpHaltReason> {
+        const MAX: usize = mshv_bindings::HV_READ_WRITE_GPA_MAX_SIZE as usize;
+        for (off, chunk) in data.chunks_mut(MAX).enumerate() {
+            let mut arg = mshv_bindings::mshv_read_write_gpa {
+                base_gpa: gpa + (off * MAX) as u64,
+                byte_count: chunk.len() as u32,
+                ..Default::default()
+            };
+            let out = self.runner.vcpufd.gpa_read(&mut arg).map_err(|e| {
+                tracing::error!(error = %e, gpa, "failed to read GHCB shared page");
+                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+            })?;
+            chunk.copy_from_slice(&out.data[..chunk.len()]);
+        }
+        Ok(())
+    }
+
+    fn ghcb_write(&self, gpa: u64, data: &[u8]) -> Result<(), VpHaltReason> {
+        const MAX: usize = mshv_bindings::HV_READ_WRITE_GPA_MAX_SIZE as usize;
+        for (off, chunk) in data.chunks(MAX).enumerate() {
+            let mut buf = [0u8; MAX];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let mut arg = mshv_bindings::mshv_read_write_gpa {
+                base_gpa: gpa + (off * MAX) as u64,
+                byte_count: chunk.len() as u32,
+                data: buf,
+                ..Default::default()
+            };
+            self.runner.vcpufd.gpa_write(&mut arg).map_err(|e| {
+                tracing::error!(error = %e, gpa, "failed to write GHCB shared page");
+                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Handles a SEV-SNP `#VMGEXIT` intercept. The hypervisor surfaces GHCB-MSR
+    /// protocol requests and the GHCB-page Non-Automatic Exit (NAE) events that
+    /// it does not offload. This mirrors cloud-hypervisor's mshv run loop.
+    async fn handle_sev_vmgexit_intercept(
+        &mut self,
+        message: &HvMessage,
+        dev: &impl CpuIo,
+    ) -> Result<(), VpHaltReason> {
+        use mshv_bindings::hv_register_name_HV_X64_REGISTER_GHCB as REG_GHCB;
+        use mshv_bindings::hv_register_name_HV_X64_REGISTER_SEV_DOORBELL_GPA as REG_DOORBELL;
+        use mshv_bindings::hv_register_name_HV_X64_REGISTER_SEV_GHCB_GPA as REG_GHCB_GPA;
+        use mshv_bindings::snp::*;
+
+        // GHCB page byte offsets of the relevant scratch fields.
+        const GHCB_RAX_OFFSET: u64 = 0x01F8;
+        const GHCB_RBX_OFFSET: u64 = 0x0318;
+        const GHCB_SW_EXITINFO1_OFFSET: u64 = 0x398;
+        const GHCB_SW_EXITINFO2_OFFSET: u64 = 0x3A0;
+
+        let info = message.as_message::<hvdef::HvX64VmgexitInterceptMessage>();
+        let ghcb_msr = info.ghcb_msr;
+        let sw_exit_code = info.ghcb_page.standard.sw_exit_code;
+        let sw_exit_info1 = info.ghcb_page.standard.sw_exit_info1;
+        let sw_exit_info2 = info.ghcb_page.standard.sw_exit_info2;
+        let sw_scratch = info.ghcb_page.standard.sw_scratch;
+
+        let ghcb_op = (ghcb_msr & GHCB_INFO_MASK as u64) as u32;
+        let ghcb_data = ghcb_msr >> GHCB_INFO_BIT_WIDTH;
+
+        match ghcb_op {
+            GHCB_INFO_SPECIAL_DBGPRINT => {}
+            GHCB_INFO_HYP_FEATURE_REQUEST => {
+                assert!(ghcb_data == 0);
+                let mut resp = GHCB_INFO_HYP_FEATURE_RESPONSE as u64;
+                resp |= ((GHCB_HYP_FEATURE_SEV_SNP | GHCB_HYP_FEATURE_SEV_SNP_AP_CREATION) as u64)
+                    << GHCB_INFO_BIT_WIDTH;
+                self.sev_set_reg(REG_GHCB, resp)?;
+            }
+            GHCB_INFO_SEV_INFO_REQUEST => {
+                let cpu_leaf = self
+                    .runner
+                    .vcpufd
+                    .get_cpuid_values(0x8000_001F, 0, 0, 0)
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "failed to query SEV CPUID leaf");
+                        VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+                    })?;
+                // EBX[5:0] is the page-table encryption (C-) bit position.
+                let pbit_encryption = (cpu_leaf[1] & 0x3f) as u64;
+                let mut resp = GHCB_INFO_SEV_INFO_RESPONSE as u64;
+                resp |= (GHCB_PROTOCOL_VERSION_MAX as u64) << 48;
+                resp |= (GHCB_PROTOCOL_VERSION_MIN as u64) << 32;
+                resp |= pbit_encryption << 24;
+                self.sev_set_reg(REG_GHCB, resp)?;
+            }
+            GHCB_INFO_REGISTER_REQUEST => {
+                // Disable the previously registered GHCB page (clear enable bit).
+                let prev = self.sev_get_reg(REG_GHCB_GPA)?;
+                self.sev_set_reg(REG_GHCB_GPA, prev & !1u64)?;
+
+                // The new GHCB GPA register: bit 0 = enabled, bits[63:12] = page.
+                let page_number = ghcb_msr >> GHCB_INFO_BIT_WIDTH;
+                let ghcb_gpa_reg = (page_number << GHCB_INFO_BIT_WIDTH) | 1;
+                self.sev_set_reg(REG_GHCB_GPA, ghcb_gpa_reg)?;
+
+                let resp = GHCB_INFO_REGISTER_RESPONSE as u64 | (page_number << GHCB_INFO_BIT_WIDTH);
+                self.sev_set_reg(REG_GHCB, resp)?;
+            }
+            GHCB_INFO_NORMAL => {
+                let exit_code = sw_exit_code as u32;
+                let pfn = ghcb_msr >> GHCB_INFO_BIT_WIDTH;
+                let ghcb_gpa = pfn << GHCB_INFO_BIT_WIDTH;
+                match exit_code {
+                    SVM_EXITCODE_HV_DOORBELL_PAGE => {
+                        let op = sw_exit_info1 as u32;
+                        match op {
+                            SVM_NAE_HV_DOORBELL_PAGE_GET_PREFERRED => {
+                                let preferred: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+                                self.ghcb_write(
+                                    ghcb_gpa + GHCB_SW_EXITINFO2_OFFSET,
+                                    &preferred.to_le_bytes(),
+                                )?;
+                            }
+                            SVM_NAE_HV_DOORBELL_PAGE_SET => {
+                                let doorbell_reg =
+                                    ((sw_exit_info2 >> 12) << GHCB_INFO_BIT_WIDTH) | 1;
+                                self.sev_set_reg(REG_DOORBELL, doorbell_reg)?;
+                                self.ghcb_write(
+                                    ghcb_gpa + GHCB_SW_EXITINFO2_OFFSET,
+                                    &sw_exit_info2.to_le_bytes(),
+                                )?;
+                                self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                            }
+                            SVM_NAE_HV_DOORBELL_PAGE_QUERY => {
+                                let doorbell_gpa = self.sev_get_reg(REG_DOORBELL)?;
+                                self.ghcb_write(
+                                    ghcb_gpa + GHCB_SW_EXITINFO2_OFFSET,
+                                    &doorbell_gpa.to_le_bytes(),
+                                )?;
+                                self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                            }
+                            SVM_NAE_HV_DOORBELL_PAGE_CLEAR => {
+                                self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO2_OFFSET, &[0; 8])?;
+                            }
+                            _ => {
+                                tracing::error!(op, "unhandled SEV doorbell-page NAE");
+                                return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+                            }
+                        }
+                    }
+                    SVM_EXITCODE_IOIO_PROT => {
+                        let exit_info1 = sw_exit_info1 as u32;
+                        // SVM IOIO interception info: bit0 TYPE (1=IN/read,
+                        // 0=OUT/write), bit4 SZ8, bit5 SZ16, bits[31:16] port.
+                        let is_write = (exit_info1 & 1) == 0;
+                        let port = (exit_info1 >> 16) as u16;
+                        let len = if exit_info1 & (1 << 4) != 0 {
+                            1
+                        } else if exit_info1 & (1 << 5) != 0 {
+                            2
+                        } else {
+                            4
+                        };
+
+                        let mut data = [0u8; 8];
+                        self.ghcb_read(ghcb_gpa + GHCB_RAX_OFFSET, &mut data)?;
+
+                        if is_write {
+                            dev.write_io(self.vpindex, port, &data[..len]).await;
+                        } else {
+                            dev.read_io(self.vpindex, port, &mut data[..len]).await;
+                            self.ghcb_write(ghcb_gpa + GHCB_RAX_OFFSET, &data)?;
+                        }
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                    }
+                    SVM_EXITCODE_MMIO_READ => {
+                        let src_gpa = sw_exit_info1;
+                        let dst_gpa = sw_scratch;
+                        let data_len = sw_exit_info2 as usize;
+                        assert!(data_len <= 0x8);
+                        let mut data = vec![0u8; data_len];
+                        dev.read_mmio(self.vpindex, src_gpa, &mut data).await;
+                        self.ghcb_write(dst_gpa, &data)?;
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                    }
+                    SVM_EXITCODE_MMIO_WRITE => {
+                        let dst_gpa = sw_exit_info1;
+                        let src_gpa = sw_scratch;
+                        let data_len = sw_exit_info2 as usize;
+                        assert!(data_len <= 0x8);
+                        let mut data = vec![0u8; data_len];
+                        self.ghcb_read(src_gpa, &mut data)?;
+                        dev.write_mmio(self.vpindex, dst_gpa, &data).await;
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                    }
+                    SVM_EXITCODE_SNP_GUEST_REQUEST | SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST => {
+                        if exit_code == SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST {
+                            // Extended guest requests (certificate fetch) are not
+                            // supported; return empty certificate data, matching
+                            // KVM's behaviour.
+                            let mut data = [0u8; 8];
+                            self.ghcb_read(ghcb_gpa + GHCB_RAX_OFFSET, &mut data)?;
+                            let data_gpa = u64::from_le_bytes(data);
+                            self.ghcb_read(ghcb_gpa + GHCB_RBX_OFFSET, &mut data)?;
+                            let data_npages = u64::from_le_bytes(data);
+                            if data_npages > 0 {
+                                self.ghcb_write(data_gpa, &[0; 24])?;
+                            }
+                        }
+
+                        let psp_req = mshv_bindings::mshv_issue_psp_guest_request {
+                            req_gpa: sw_exit_info1,
+                            rsp_gpa: sw_exit_info2,
+                        };
+                        self.partition
+                            .vmfd
+                            .psp_issue_guest_request(&psp_req)
+                            .map_err(|e| {
+                                tracing::error!(error = %e, "PSP guest request failed");
+                                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+                            })?;
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO2_OFFSET, &[0; 8])?;
+                    }
+                    SVM_EXITCODE_SNP_AP_CREATION => {
+                        let vmsa_gpa = sw_exit_info2;
+                        let apic_id = sw_exit_info1 >> 32;
+                        let ap_create_req = mshv_bindings::mshv_sev_snp_ap_create {
+                            vp_id: apic_id,
+                            vmsa_gpa,
+                        };
+                        self.partition
+                            .vmfd
+                            .sev_snp_ap_create(&ap_create_req)
+                            .map_err(|e| {
+                                tracing::error!(error = %e, "SNP AP creation failed");
+                                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+                            })?;
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                    }
+                    _ => {
+                        tracing::error!(exit_code, "unhandled GHCB NAE exit code");
+                        return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+                    }
+                }
+            }
+            _ => {
+                tracing::error!(ghcb_op, "unsupported VMGEXIT GHCB operation");
+                return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+            }
+        }
+
+        Ok(())
     }
 }
 
