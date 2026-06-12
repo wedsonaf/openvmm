@@ -443,6 +443,23 @@ fn write_snp_cpuid_page(
     const SNP_CPUID_TABLE_HEADER_SIZE: usize = 16;
     const SNP_CPUID_FN_SIZE: usize = 48;
 
+    // The SNP firmware only validates the standard (0x0000_0000..=0x0000_FFFF)
+    // and extended (0x8000_0000..=0x8000_FFFF) CPUID function ranges. KVM's
+    // synthetic hypervisor leaves (0x4000_xxxx) are not part of the SNP CPUID
+    // page (the guest obtains them via the GHCB CPUID protocol instead) and
+    // would both be rejected by the PSP and overflow the 64-entry page.
+    let cpuid: Vec<kvm::kvm_cpuid_entry2> = cpuid
+        .iter()
+        .copied()
+        .filter(|e| e.function <= 0xFFFF || (0x8000_0000..=0x8000_FFFF).contains(&e.function))
+        // Drop leaves that read back as all-zero on this host: they carry no
+        // information (a leaf absent from the SNP CPUID page reads as zero in
+        // the guest anyway), they are typically Intel-only functions that an
+        // AMD host returns zero for, and dropping them keeps the page within
+        // the 64-entry SNP limit.
+        .filter(|e| !(e.eax == 0 && e.ebx == 0 && e.ecx == 0 && e.edx == 0))
+        .collect();
+    let cpuid = cpuid.as_slice();
     if cpuid.len() > SNP_CPUID_COUNT_MAX {
         return Err(KvmError::TooManySnpCpuidEntries(cpuid.len()));
     }
