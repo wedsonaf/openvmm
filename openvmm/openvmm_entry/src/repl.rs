@@ -429,6 +429,16 @@ pub(crate) async fn run_repl(
                 term::revert_terminal_on_panic()
             }
 
+            // When stdin is not a terminal (e.g. running headless/backgrounded),
+            // do not touch terminal state or read stdin: doing so would raise
+            // SIGTTIN/SIGTTOU and stop the whole process, freezing the VPs.
+            if !io::stdin().is_terminal() {
+                tracing::info!("stdin is not a terminal; interactive console disabled");
+                loop {
+                    std::thread::park();
+                }
+            }
+
             let mut rl = rustyline::Editor::<
                 OpenvmmRustylineEditor,
                 rustyline::history::FileHistory,
