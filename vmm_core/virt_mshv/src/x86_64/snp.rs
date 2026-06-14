@@ -350,10 +350,14 @@ impl MshvPartitionInner {
         {
             return;
         }
+        // Default matches the rustics SNP layout (`SNP_SHARED_BASE` in
+        // crates/ghcb): a low, fixed carve-out so small SNP guests boot.
+        // Must be kept in sync with that constant; override for other
+        // guests via `OPENVMM_SNP_SHARED_BASE`.
         let base = std::env::var("OPENVMM_SNP_SHARED_BASE")
             .ok()
             .and_then(|s| parse_u64(&s))
-            .unwrap_or(0x420_0000);
+            .unwrap_or(0x120_0000);
         let pages = std::env::var("OPENVMM_SNP_SHARED_PAGES")
             .ok()
             .and_then(|s| parse_u64(&s))
