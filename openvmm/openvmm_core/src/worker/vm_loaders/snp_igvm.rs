@@ -125,8 +125,9 @@ pub fn load_snp_igvm(
                 if compatibility_mask & snp_mask == 0 {
                     continue;
                 }
-                // Only the BSP VMSA is supported for direct boot; APs are
-                // brought up by the guest via SNP_AP_CREATION at runtime.
+                // Only the BSP VMSA is imported; APs are brought up by the guest
+                // at runtime via the SNP_AP_CREATION NAE (serviced by the mshv
+                // backend), so no AP VP contexts are bound at launch.
                 if *vp_index != 0 {
                     continue;
                 }

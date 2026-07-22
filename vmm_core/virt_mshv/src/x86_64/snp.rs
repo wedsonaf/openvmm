@@ -144,6 +144,12 @@ impl MshvPartitionInner {
             for page in &pages {
                 tracing::info!(range = %page.range, acceptance = ?page.acceptance, tag = %page.tag, "SNP import page (igvm)");
             }
+
+            // Import only the measured launch pages. rustics PVALIDATEs the
+            // rest of its guest RAM itself during early boot, so — unlike the
+            // old RAM hack — the bulk of guest RAM is not imported (and
+            // PSP-measured) at launch, which dominated launch time.
+            pages.sort_by_key(|p| p.range.start());
             (pages, vmsa_gpa)
         } else {
             // Build the BSP's VMSA from the boot register state stashed by the
@@ -157,14 +163,8 @@ impl MshvPartitionInner {
                 .ok_or(ErrorInner::SnpMissingBspRegs)?;
             let vmsa = build_snp_vmsa(&regs);
 
-            // Accept all of guest RAM, because rustics has no bootshim/boot mode
-            // that can accept memory itself (mirrors the KVM "RAM hack").
-            let ram_ranges: Vec<MemoryRange> =
-                self.mem_layout.ram().iter().map(|r| r.range).collect();
-
-            // Reserve the VMSA page as a VP-context import so that the RAM hack
-            // carves it out of the normal page import and it is imported as a
-            // VMSA page instead.
+            // Reserve the VMSA page as a VP-context import so it is imported as
+            // a VMSA page instead of a normal page.
             let mut input_pages = pages.to_vec();
             input_pages.push(virt::InitialPageImport {
                 range: MemoryRange::new(VMSA_GPA..VMSA_GPA + HV_PAGE_SIZE),
@@ -173,13 +173,12 @@ impl MshvPartitionInner {
                 tag: "mshv-snp-vmsa".into(),
             });
 
-            let mut pages = pages_with_ram_hack(&input_pages, &ram_ranges);
+            // Import only the measured launch pages; the guest PVALIDATEs the
+            // rest of its RAM itself (see the IGVM path above).
+            let mut pages = input_pages;
             // Import pages in ascending GPA order for a deterministic measurement.
             pages.sort_by_key(|p| p.range.start());
 
-            for ram in &ram_ranges {
-                tracing::info!(range = %ram, "SNP guest RAM range");
-            }
             for page in &pages {
                 tracing::info!(range = %page.range, acceptance = ?page.acceptance, tag = %page.tag, "SNP import page");
             }
@@ -405,13 +404,23 @@ impl MshvPartitionInner {
                 .bsp_vcpufd
                 .get_cpuid_values(leaf.eax, leaf.ecx, 0, 0)
                 .map_err(|e| ErrorInner::SnpCpuid(e.into()))?;
+            let mut ebx_out = vals[1];
+            // Leaf 1 EBX[23:16] = "max addressable logical processor IDs per
+            // package". The hypervisor reports the host's value (e.g. 16); the
+            // guest uses it to discover how many APs to bring up (see rustics
+            // `start_smp_snp`). Override it with this partition's actual VP count
+            // so the guest only starts the VPs that exist.
+            if leaf.eax == 1 {
+                let vp_count = (self.vps.len() as u32).min(0xFF);
+                ebx_out = (ebx_out & 0xFF00_FFFF) | (vp_count << 16);
+            }
             page.cpuid_leaf_info[i] = HvPspCpuidLeaf {
                 eax_in: leaf.eax,
                 ecx_in: leaf.ecx,
                 xfem_in: 0,
                 xss_in: 0,
                 eax_out: vals[0],
-                ebx_out: vals[1],
+                ebx_out,
                 ecx_out: vals[2],
                 edx_out: vals[3],
                 reserved_z: 0,
@@ -494,46 +503,6 @@ fn snp_isolated_page_type(acceptance: BootPageAcceptance) -> Result<Option<u8>, 
             return Err(ErrorInner::UnsupportedSnpPageAcceptance(acceptance).into());
         }
     })
-}
-
-/// Returns `pages` augmented with `Exclusive` imports covering any guest RAM not
-/// already covered by an import. Mirrors the KVM "RAM hack" used to boot guests
-/// that cannot accept their own memory.
-fn pages_with_ram_hack(
-    pages: &[virt::InitialPageImport],
-    ram_ranges: &[MemoryRange],
-) -> Vec<virt::InitialPageImport> {
-    let mut pages = pages.to_vec();
-    let mut imported: Vec<MemoryRange> = pages.iter().map(|p| p.range).collect();
-    imported.sort_by_key(|r| (r.start(), r.end()));
-
-    for ram in ram_ranges {
-        let mut cursor = ram.start();
-        for range in &imported {
-            let start = range.start().max(ram.start());
-            let end = range.end().min(ram.end());
-            if start >= end {
-                continue;
-            }
-            if cursor < start {
-                pages.push(ram_hack_page(MemoryRange::new(cursor..start)));
-            }
-            cursor = cursor.max(end);
-        }
-        if cursor < ram.end() {
-            pages.push(ram_hack_page(MemoryRange::new(cursor..ram.end())));
-        }
-    }
-    pages
-}
-
-fn ram_hack_page(range: MemoryRange) -> virt::InitialPageImport {
-    virt::InitialPageImport {
-        range,
-        visibility: virt::PageVisibility::Exclusive,
-        acceptance: BootPageAcceptance::Exclusive,
-        tag: "mshv-snp-ram-hack".into(),
-    }
 }
 
 /// Sets a typed register-state value onto a VP directly through its `VcpuFd`,

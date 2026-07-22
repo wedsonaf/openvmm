@@ -501,10 +501,40 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             .config
             .processor_topology
             .vps()
-            .map(|vp| MshvProcessorBinder {
-                partition: partition.inner.clone(),
-                vpindex: vp.vp_index,
-                vcpufd: None,
+            .map(|vp| {
+                // For an isolated (SEV-SNP) partition, eagerly create the AP
+                // vCPUs now, during partition setup and before the initial-page
+                // import is finalized. This mirrors cloud-hypervisor, which
+                // creates all boot vCPUs before the SNP launch is finalized.
+                // The hypervisor only wires up a vCPU's local-APIC emulation
+                // when the vCPU is created before the launch completes; AP
+                // vCPUs created lazily after the partition is running get no
+                // APIC emulation, so their x2APIC MSR accesses are reflected to
+                // the VMM as unhandled GHCB NAEs and triple-fault the AP.
+                let vcpufd = if partition.inner.isolation.is_isolated() && !vp.vp_index.is_bsp() {
+                    match partition
+                        .inner
+                        .vmfd
+                        .create_vcpu(u8::try_from(vp.vp_index.index()).expect("validated above"))
+                    {
+                        Ok(fd) => Some(fd),
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                vp = vp.vp_index.index(),
+                                "failed to pre-create SNP AP vCPU"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                MshvProcessorBinder {
+                    partition: partition.inner.clone(),
+                    vpindex: vp.vp_index,
+                    vcpufd,
+                }
             })
             .collect();
 
@@ -967,9 +997,16 @@ impl MshvProcessor<'_> {
 
         // GHCB page byte offsets of the relevant scratch fields.
         const GHCB_RAX_OFFSET: u64 = 0x01F8;
+        const GHCB_RCX_OFFSET: u64 = 0x0308;
+        const GHCB_RDX_OFFSET: u64 = 0x0310;
         const GHCB_RBX_OFFSET: u64 = 0x0318;
         const GHCB_SW_EXITINFO1_OFFSET: u64 = 0x398;
         const GHCB_SW_EXITINFO2_OFFSET: u64 = 0x3A0;
+
+        // SVM exit codes for the NAEs that mshv reflects to the VMM for
+        // AP-created vCPUs (it offloads these internally for the BSP).
+        const SVM_EXITCODE_CPUID: u32 = 0x72;
+        const SVM_EXITCODE_MSR: u32 = 0x7c;
 
         let info = message.as_message::<hvdef::HvX64VmgexitInterceptMessage>();
         let ghcb_msr = info.ghcb_msr;
@@ -980,10 +1017,6 @@ impl MshvProcessor<'_> {
         // shared pool now so kernel offload backends (vhost_vsock) can reach the
         // guest's virtqueues/buffers once their queues start.
         self.partition.acquire_shared_host_access_once();
-        let sw_exit_code = info.ghcb_page.standard.sw_exit_code;
-        let sw_exit_info1 = info.ghcb_page.standard.sw_exit_info1;
-        let sw_exit_info2 = info.ghcb_page.standard.sw_exit_info2;
-        let sw_scratch = info.ghcb_page.standard.sw_scratch;
 
         let ghcb_op = (ghcb_msr & GHCB_INFO_MASK as u64) as u32;
         let ghcb_data = ghcb_msr >> GHCB_INFO_BIT_WIDTH;
@@ -1028,9 +1061,26 @@ impl MshvProcessor<'_> {
                 self.sev_set_reg(REG_GHCB, resp)?;
             }
             GHCB_INFO_NORMAL => {
-                let exit_code = sw_exit_code as u32;
                 let pfn = ghcb_msr >> GHCB_INFO_BIT_WIDTH;
                 let ghcb_gpa = pfn << GHCB_INFO_BIT_WIDTH;
+
+                // Read the GHCB control fields straight from guest memory
+                // rather than from the intercept message's `ghcb_page`
+                // snapshot. mshv does not reliably populate that snapshot for
+                // AP-created vCPUs (it arrives all-zero), which made every AP
+                // GHCB NAE look like exit_code 0 and triple-fault the AP. The
+                // vCPU is paused for the duration of this intercept and the
+                // guest serializes GHCB use with a spinlock, so the page is
+                // stable; the in-memory copy is authoritative.
+                let read_ghcb_u64 = |this: &mut Self, off: u64| -> u64 {
+                    let mut buf = [0u8; 8];
+                    let _ = this.ghcb_read(ghcb_gpa + off, &mut buf);
+                    u64::from_le_bytes(buf)
+                };
+                let exit_code = read_ghcb_u64(self, 0x390) as u32;
+                let sw_exit_info1 = read_ghcb_u64(self, 0x398);
+                let sw_exit_info2 = read_ghcb_u64(self, 0x3A0);
+                let sw_scratch = read_ghcb_u64(self, 0x3A8);
                 match exit_code {
                     SVM_EXITCODE_HV_DOORBELL_PAGE => {
                         let op = sw_exit_info1 as u32;
@@ -1142,30 +1192,155 @@ impl MshvProcessor<'_> {
                             })?;
                         self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO2_OFFSET, &[0; 8])?;
                     }
+                    SVM_EXITCODE_MSR => {
+                        // mshv reflects AP MSR NAEs to the VMM (it offloads
+                        // them for the BSP). SW_EXITINFO1 == 1 selects WRMSR,
+                        // 0 selects RDMSR; RCX holds the MSR index.
+                        let mut rcx = [0u8; 8];
+                        self.ghcb_read(ghcb_gpa + GHCB_RCX_OFFSET, &mut rcx)?;
+                        let msr_index = u32::from_le_bytes(rcx[..4].try_into().unwrap());
+                        let is_write = sw_exit_info1 == 1;
+
+                        // Service the AP's MSR through the mshv MSR ioctls
+                        // (set_msrs/get_msrs), NOT a raw SetVpRegisters. Writing
+                        // x2APIC MSRs (SIVR software-enable, IA32_APIC_BASE x2
+                        // mode, timer LVT, ICR) via the MSR path drives mshv's
+                        // in-kernel LAPIC, so the AP's LAPIC is actually enabled
+                        // and can receive interrupts into its #HV doorbell. A
+                        // raw register write leaves the LAPIC dormant. This
+                        // mirrors cloud-hypervisor's SVM_EXITCODE_MSR handling.
+                        if is_write {
+                            let mut rax = [0u8; 8];
+                            let mut rdx = [0u8; 8];
+                            self.ghcb_read(ghcb_gpa + GHCB_RAX_OFFSET, &mut rax)?;
+                            self.ghcb_read(ghcb_gpa + GHCB_RDX_OFFSET, &mut rdx)?;
+                            let lo = u32::from_le_bytes(rax[..4].try_into().unwrap()) as u64;
+                            let hi = u32::from_le_bytes(rdx[..4].try_into().unwrap()) as u64;
+                            let entry = mshv_bindings::msr_entry {
+                                index: msr_index,
+                                data: (hi << 32) | lo,
+                                ..Default::default()
+                            };
+                            let entries = mshv_bindings::Msrs::from_entries(&[entry])
+                                .map_err(|_| VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
+                            self.runner.vcpufd.set_msrs(&entries).map_err(|e| {
+                                tracing::error!(error = %e, msr_index, "AP WRMSR NAE failed");
+                                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+                            })?;
+                        } else {
+                            let value = if msr_index == 0x1B {
+                                // IA32_APIC_BASE. mshv's get_msrs rejects this
+                                // register for AP-created vCPUs (GetVpRegisters
+                                // InvalidParameter), so synthesize it. The guest
+                                // only needs the base + enable/BSP bits, which
+                                // follow the partition config (x2APIC on).
+                                let mut v: u64 = 0xFEE0_0000;
+                                v |= 1 << 11; // global enable
+                                v |= 1 << 10; // x2APIC enable
+                                if self.vpindex.is_bsp() {
+                                    v |= 1 << 8; // BSP
+                                }
+                                v
+                            } else {
+                                let entry = mshv_bindings::msr_entry {
+                                    index: msr_index,
+                                    ..Default::default()
+                                };
+                                let mut entries = mshv_bindings::Msrs::from_entries(&[entry])
+                                    .map_err(|_| VpHaltReason::TripleFault { vtl: Vtl::Vtl0 })?;
+                                self.runner.vcpufd.get_msrs(&mut entries).map_err(|e| {
+                                    tracing::error!(error = %e, msr_index, "AP RDMSR NAE failed");
+                                    VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+                                })?;
+                                entries.as_slice()[0].data
+                            };
+                            let lo = value & 0xFFFF_FFFF;
+                            let hi = value >> 32;
+                            self.ghcb_write(ghcb_gpa + GHCB_RAX_OFFSET, &lo.to_le_bytes())?;
+                            self.ghcb_write(ghcb_gpa + GHCB_RDX_OFFSET, &hi.to_le_bytes())?;
+                        }
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                    }
+                    SVM_EXITCODE_CPUID => {
+                        // mshv reflects AP CPUID NAEs to the VMM. EAX selects the
+                        // leaf, ECX the sub-leaf.
+                        let mut rax = [0u8; 8];
+                        let mut rcx = [0u8; 8];
+                        self.ghcb_read(ghcb_gpa + GHCB_RAX_OFFSET, &mut rax)?;
+                        self.ghcb_read(ghcb_gpa + GHCB_RCX_OFFSET, &mut rcx)?;
+                        let leaf = u32::from_le_bytes(rax[..4].try_into().unwrap());
+                        let subleaf = u32::from_le_bytes(rcx[..4].try_into().unwrap());
+                        let vals = self
+                            .runner
+                            .vcpufd
+                            .get_cpuid_values(leaf, subleaf, 0, 0)
+                            .map_err(|e| {
+                                tracing::error!(error = %e, leaf, "AP CPUID NAE failed");
+                                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
+                            })?;
+                        self.ghcb_write(ghcb_gpa + GHCB_RAX_OFFSET, &(vals[0] as u64).to_le_bytes())?;
+                        self.ghcb_write(ghcb_gpa + GHCB_RBX_OFFSET, &(vals[1] as u64).to_le_bytes())?;
+                        self.ghcb_write(ghcb_gpa + GHCB_RCX_OFFSET, &(vals[2] as u64).to_le_bytes())?;
+                        self.ghcb_write(ghcb_gpa + GHCB_RDX_OFFSET, &(vals[3] as u64).to_le_bytes())?;
+                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                    }
                     SVM_EXITCODE_SNP_AP_CREATION => {
-                        let vmsa_gpa = sw_exit_info2;
+                        // Runtime SNP AP creation (the mechanism Linux and
+                        // cloud-hypervisor use): the guest built the AP's VMSA and
+                        // requests the hypervisor bind it and start the vCPU. The
+                        // apic id is in sw_exit_info1[63:32]; the VMSA GPA is
+                        // sw_exit_info2. Service it via the mshv `sev_snp_ap_create`
+                        // ioctl, exactly like cloud-hypervisor. mshv then delivers
+                        // the restricted-injection #HV doorbell to the new AP, so
+                        // no launch-bound AP VP contexts / INIT-SIPI are needed.
                         let apic_id = sw_exit_info1 >> 32;
-                        let ap_create_req = mshv_bindings::mshv_sev_snp_ap_create {
+                        let vmsa_gpa = sw_exit_info2;
+                        let req = mshv_bindings::mshv_sev_snp_ap_create {
                             vp_id: apic_id,
                             vmsa_gpa,
                         };
-                        self.partition
-                            .vmfd
-                            .sev_snp_ap_create(&ap_create_req)
-                            .map_err(|e| {
-                                tracing::error!(error = %e, "SNP AP creation failed");
-                                VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
-                            })?;
-                        self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                        match self.partition.vmfd.sev_snp_ap_create(&req) {
+                            Ok(()) => {
+                                // Success: clear SW_EXITINFO1's low dword so the
+                                // guest's NAE returns Ok.
+                                self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &[0; 4])?;
+                            }
+                            Err(e) => {
+                                // The guest asked to start a vCPU the VMM does not
+                                // have -- its MADT advertises more CPUs than were
+                                // provisioned (openvmm `-p N`). Signal the failure
+                                // to the guest by setting SW_EXITINFO1's low dword
+                                // non-zero instead of triple-faulting the BSP; the
+                                // guest treats a non-zero result as "AP not
+                                // started" and boots with the CPUs it does have.
+                                tracing::warn!(
+                                    error = &e as &dyn std::error::Error,
+                                    apic_id,
+                                    vmsa_gpa = format_args!("{:#x}", vmsa_gpa),
+                                    "SNP_AP_CREATION failed; signaling guest (likely fewer vCPUs than the MADT advertises)"
+                                );
+                                self.ghcb_write(ghcb_gpa + GHCB_SW_EXITINFO1_OFFSET, &1u32.to_le_bytes())?;
+                            }
+                        }
                     }
                     _ => {
-                        tracing::error!(exit_code, "unhandled GHCB NAE exit code");
+                        let mut rcx = [0u8; 8];
+                        let _ = self.ghcb_read(ghcb_gpa + 0x308, &mut rcx);
+                        tracing::error!(
+                            exit_code,
+                            vp = self.vpindex.index(),
+                            ghcb_gpa = format_args!("{:#x}", ghcb_gpa),
+                            sw_exit_info1 = format_args!("{:#x}", sw_exit_info1),
+                            sw_exit_info2 = format_args!("{:#x}", sw_exit_info2),
+                            msr_index = format_args!("{:#x}", u64::from_le_bytes(rcx)),
+                            "unhandled GHCB NAE exit code"
+                        );
                         return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
                     }
                 }
             }
             _ => {
-                tracing::error!(ghcb_op, "unsupported VMGEXIT GHCB operation");
+                tracing::error!(ghcb_op, ghcb_msr = format_args!("{:#x}", ghcb_msr), "unsupported VMGEXIT GHCB operation");
                 return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
             }
         }
